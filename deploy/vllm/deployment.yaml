@@ -1,0 +1,83 @@
+# vLLM serving one model on one GPU per replica. KEDA owns the replica
+# count (deploy/keda), so there is no "replicas" field here: applying this
+# file again must not undo a scale-up.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm
+  namespace: inference
+  labels: { app.kubernetes.io/name: vllm, app.kubernetes.io/component: inference }
+spec:
+  selector:
+    matchLabels: { app.kubernetes.io/name: vllm }
+  strategy:
+    type: RollingUpdate
+    # Never run the old and new version on a GPU each during a rollout: GPUs
+    # are the scarce resource, a short dip in capacity is cheaper.
+    rollingUpdate: { maxSurge: 0, maxUnavailable: 1 }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: vllm, app.kubernetes.io/component: inference }
+    spec:
+      # Long enough for vLLM to finish the requests it is generating when a
+      # scale-down picks this pod. The longest answer at max_tokens takes
+      # about 90 s on this model.
+      terminationGracePeriodSeconds: 120
+      nodeSelector:
+        karpenter.sh/nodepool: gpu
+      tolerations:
+        - { key: nvidia.com/gpu, operator: Exists, effect: NoSchedule }
+      containers:
+        - name: vllm
+          # Pin the version you load-tested; metric names change between releases.
+          image: vllm/vllm-openai:v0.8.5
+          args:
+            - --model=meta-llama/Llama-3.1-8B-Instruct
+            - --served-model-name=llama-3.1-8b
+            - --max-model-len=8192
+            - --max-num-seqs=64
+            - --gpu-memory-utilization=0.90
+            - --disable-log-requests
+          env:
+            - name: HF_TOKEN
+              valueFrom: { secretKeyRef: { name: huggingface, key: token, optional: true } }
+            - name: HF_HOME
+              value: /models
+          ports:
+            - { name: http, containerPort: 8000 }
+          resources:
+            requests: { cpu: "3", memory: 14Gi, nvidia.com/gpu: "1" }
+            limits: { memory: 14Gi, nvidia.com/gpu: "1" }
+          # Weights take a couple of minutes to download and load. The startup
+          # probe allows ten; readiness then gates traffic on every check.
+          startupProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+            failureThreshold: 120
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 15
+            failureThreshold: 4
+          lifecycle:
+            # Give endpoint removal time to reach every gateway replica before
+            # vLLM stops accepting connections.
+            preStop:
+              sleep: { seconds: 10 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: models, mountPath: /models }
+            - { name: shm, mountPath: /dev/shm }
+      volumes:
+        # Weights are cached on the node's disk; a cold node downloads them
+        # again. See docs/runbook.md for moving the cache to S3 or EFS.
+        - name: models
+          emptyDir: { sizeLimit: 40Gi }
+        # PyTorch needs more shared memory than the container default.
+        - name: shm
+          emptyDir: { medium: Memory, sizeLimit: 2Gi }

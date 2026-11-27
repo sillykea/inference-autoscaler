@@ -1,0 +1,45 @@
+# The same Deployment name, Service and metrics as deploy/vllm, served by
+# cmd/mockvllm on CPU. Apply this instead of deploy/vllm on kind or minikube
+# to try the KEDA triggers and the gateway fallback without a GPU.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm
+  namespace: inference
+  labels: { app.kubernetes.io/name: vllm }
+spec:
+  selector:
+    matchLabels: { app.kubernetes.io/name: vllm }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: vllm }
+    spec:
+      terminationGracePeriodSeconds: 90
+      containers:
+        - name: vllm
+          image: ghcr.io/sillykea/inference-autoscaler/mockvllm:latest
+          args: [-model=llama-3.1-8b, -max-seqs=8, -tokens-per-sec=30, -load-time=20s, -drain=60s]
+          ports:
+            - { name: http, containerPort: 8000 }
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 2
+          resources:
+            requests: { cpu: 50m, memory: 32Mi }
+            limits: { memory: 64Mi }
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm
+  namespace: inference
+  labels: { app.kubernetes.io/name: vllm }
+spec:
+  selector: { app.kubernetes.io/name: vllm }
+  ports:
+    - { name: http, port: 8000, targetPort: http }

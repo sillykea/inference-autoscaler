@@ -1,0 +1,11 @@
+# Lets Karpenter consolidate GPU nodes one at a time, never all at once.
+# maxUnavailable rather than minAvailable, because the pool may be at zero.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: vllm
+  namespace: inference
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: { app.kubernetes.io/name: vllm }

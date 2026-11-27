@@ -1,0 +1,60 @@
+# Scales vLLM between 0 and 8 replicas. Why these triggers and numbers:
+# docs/adr/0001-scale-on-queue-depth.md and docs/adr/0002-scale-to-zero.md.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: vllm
+  namespace: inference
+spec:
+  scaleTargetRef:
+    name: vllm
+  minReplicaCount: 0
+  maxReplicaCount: 8
+  pollingInterval: 15
+  # Ten minutes below every activation threshold before going to zero, so a
+  # coffee break does not cost a 150 s cold start.
+  cooldownPeriod: 600
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          policies:
+            - { type: Percent, value: 100, periodSeconds: 15 }
+            - { type: Pods, value: 4, periodSeconds: 15 }
+          selectPolicy: Max
+        scaleDown:
+          stabilizationWindowSeconds: 300
+          policies:
+            - { type: Pods, value: 1, periodSeconds: 60 }
+  triggers:
+    # Demand, measured at the gateway. At zero replicas vLLM exports nothing,
+    # so this is the only signal that can wake the pool. It counts attempts
+    # on the vllm provider and requests the breaker skipped past it. Below 3
+    # requests a minute the pool stays asleep and the hosted model answers.
+    # The high threshold keeps this trigger out of scaling once awake.
+    - type: prometheus
+      name: gateway-demand
+      metadata:
+        serverAddress: http://monitoring-kube-prometheus-prometheus.monitoring.svc:9090
+        # Each half defaults to 0 on its own: the breaker metric does not exist
+        # until the breaker first opens, and "a + nothing" is nothing. The 2m
+        # window holds several scrapes; rate() over a window with one sample
+        # returns nothing, which would leave the pool asleep for good.
+        query: |
+          (sum(rate(llm_gateway_requests_total{provider="vllm"}[2m])) or vector(0))
+          + (sum(rate(llm_gateway_breaker_skips_total{provider="vllm"}[2m])) or vector(0))
+        threshold: "1000"
+        activationThreshold: "0.05"
+    # Load: requests running plus waiting, 24 per replica. That is about
+    # 40% of --max-num-seqs, leaving room for a burst while a new replica
+    # takes 150 s to start.
+    - type: prometheus
+      name: queue-depth
+      metadata:
+        serverAddress: http://monitoring-kube-prometheus-prometheus.monitoring.svc:9090
+        query: |
+          (sum(vllm:num_requests_running{model_name="llama-3.1-8b"}) or vector(0))
+          + (sum(vllm:num_requests_waiting{model_name="llama-3.1-8b"}) or vector(0))
+        threshold: "24"
+        activationThreshold: "0"

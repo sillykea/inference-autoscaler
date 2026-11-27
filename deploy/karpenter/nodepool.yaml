@@ -1,0 +1,55 @@
+# GPU nodes on demand. With vLLM at zero replicas Karpenter removes the
+# empty node after a minute, so nothing bills overnight.
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: gpu
+spec:
+  template:
+    metadata:
+      labels: { workload: gpu-inference }
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: gpu
+      requirements:
+        # One 24 GB GPU per node: L4 (g6) first, A10G (g5) if L4 is short.
+        - key: karpenter.k8s.aws/instance-family
+          operator: In
+          values: [g6, g5]
+        - key: karpenter.k8s.aws/instance-gpu-count
+          operator: In
+          values: ["1"]
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: [on-demand]
+      taints:
+        - { key: nvidia.com/gpu, value: "true", effect: NoSchedule }
+      expireAfter: 720h
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 60s
+  limits:
+    nvidia.com/gpu: "8"
+---
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: gpu
+spec:
+  # Karpenter picks the NVIDIA variant of AL2023 for GPU instance types.
+  amiSelectorTerms:
+    - alias: al2023@latest
+  role: KarpenterNodeRole-llm-platform
+  subnetSelectorTerms:
+    - tags: { karpenter.sh/discovery: llm-platform }
+  securityGroupSelectorTerms:
+    - tags: { karpenter.sh/discovery: llm-platform }
+  # The vLLM image is about 10 GB and the weights 16 GB.
+  blockDeviceMappings:
+    - deviceName: /dev/xvda
+      ebs: { volumeSize: 150Gi, volumeType: gp3, encrypted: true }
+  metadataOptions:
+    httpTokens: required
+    httpPutResponseHopLimit: 1
