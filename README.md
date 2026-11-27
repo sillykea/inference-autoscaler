@@ -68,6 +68,8 @@ go run ./cmd/simulate -cold-start 300 -gpu-hourly 0.8 # your numbers
 
 The PromQL tests found a real bug before any cluster did: the demand query first used `rate(...[1m])`, which returns nothing when the window holds only one scrape, so KEDA would have read zero demand and left the pool asleep. It now uses a 2-minute window, and each half of the sum defaults to zero on its own, because the breaker metric doesn't exist until the breaker first opens.
 
+**Not yet run on GPUs.** The manifests, rules and scaling logic are validated as above, and the cost figures come from the simulator's assumptions. The next step is a load test on a real g6.xlarge to replace those assumptions with measurements.
+
 ## Run it
 
 Requires Kubernetes 1.30+ (for the `preStop` sleep action), KEDA 2.x, kube-prometheus-stack, and on EKS, Karpenter v1 and the NVIDIA device plugin.
