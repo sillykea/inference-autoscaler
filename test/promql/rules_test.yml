@@ -1,0 +1,122 @@
+# Unit tests for deploy/monitoring/rules.yaml and the KEDA trigger queries.
+# Run with hack/check-promql.py.
+rule_files:
+  - rules.yml
+evaluation_interval: 30s
+
+tests:
+  # Two replicas at $1/h is $2/h. 3,000 prompt and 3,000 generated tokens a
+  # minute is 100 tokens/s. $2/h / 3600 / 100 * 1000 = $0.00556 per 1k.
+  - interval: 1m
+    input_series:
+      - series: 'kube_deployment_status_replicas{namespace="inference", deployment="vllm"}'
+        values: '2x20'
+      - series: 'vllm:prompt_tokens_total{model_name="llama-3.1-8b", pod="a"}'
+        values: '0+3000x20'
+      - series: 'vllm:generation_tokens_total{model_name="llama-3.1-8b", pod="a"}'
+        values: '0+3000x20'
+    promql_expr_test:
+      - expr: inference:gpu_cost_usd_per_hour
+        eval_time: 10m
+        exp_samples:
+          - labels: 'inference:gpu_cost_usd_per_hour'
+            value: 2
+      - expr: inference:pool_tokens_per_second
+        eval_time: 10m
+        exp_samples:
+          - labels: 'inference:pool_tokens_per_second'
+            value: 100
+      - expr: inference:pool_cost_usd_per_1k_tokens
+        eval_time: 10m
+        exp_samples:
+          - labels: 'inference:pool_cost_usd_per_1k_tokens'
+            value: 0.005555555555555556
+
+  # An idle pool has no cost per token: no sample, rather than +Inf or 0.
+  - interval: 1m
+    input_series:
+      - series: 'kube_deployment_status_replicas{namespace="inference", deployment="vllm"}'
+        values: '1x20'
+      - series: 'vllm:generation_tokens_total{model_name="llama-3.1-8b", pod="a"}'
+        values: '500x20'
+    promql_expr_test:
+      - expr: inference:pool_cost_usd_per_1k_tokens
+        eval_time: 10m
+        exp_samples: []
+      - expr: inference:gpu_cost_usd_per_hour
+        eval_time: 10m
+        exp_samples:
+          - labels: 'inference:gpu_cost_usd_per_hour'
+            value: 1
+
+  # The pool is at zero: vLLM exports nothing and the gateway's breaker has
+  # never opened, so llm_gateway_breaker_skips_total does not exist yet.
+  # Demand must still show, or KEDA never wakes the pool. 6 failed attempts
+  # a minute (scraped every 30 s) is 0.1 req/s, above the 0.05 activation threshold.
+  - interval: 30s
+    input_series:
+      - series: 'llm_gateway_requests_total{alias="chat-default", provider="vllm", status="error", key="default"}'
+        values: '0+3x20'
+    promql_expr_test:
+      - expr: 'round({{keda:gateway-demand}}, 0.001)'
+        eval_time: 5m
+        exp_samples:
+          - labels: '{}'
+            value: 0.1
+      - expr: '{{keda:queue-depth}}'
+        eval_time: 5m
+        exp_samples:
+          - labels: '{}'
+            value: 0
+
+  # Once the breaker is open, attempts stop and skips carry the demand.
+  - interval: 30s
+    input_series:
+      - series: 'llm_gateway_requests_total{alias="chat-default", provider="vllm", status="error", key="default"}'
+        values: '30x20'
+      - series: 'llm_gateway_breaker_skips_total{provider="vllm"}'
+        values: '0+6x20'
+    promql_expr_test:
+      - expr: 'round({{keda:gateway-demand}}, 0.001)'
+        eval_time: 5m
+        exp_samples:
+          - labels: '{}'
+            value: 0.2
+
+  # Queue depth adds running and waiting across replicas.
+  - interval: 1m
+    input_series:
+      - series: 'vllm:num_requests_running{model_name="llama-3.1-8b", pod="a"}'
+        values: '30x5'
+      - series: 'vllm:num_requests_running{model_name="llama-3.1-8b", pod="b"}'
+        values: '20x5'
+      - series: 'vllm:num_requests_waiting{model_name="llama-3.1-8b", pod="a"}'
+        values: '6x5'
+    promql_expr_test:
+      - expr: '{{keda:queue-depth}}'
+        eval_time: 2m
+        exp_samples:
+          - labels: '{}'
+            value: 56
+
+  # Replicas stuck below the desired count for 10 minutes page someone.
+  - interval: 1m
+    input_series:
+      - series: 'kube_deployment_spec_replicas{namespace="inference", deployment="vllm"}'
+        values: '2x20'
+      - series: 'kube_deployment_status_replicas_available{namespace="inference", deployment="vllm"}'
+        values: '1x20'
+    alert_rule_test:
+      - alertname: InferenceReplicasNotStarting
+        eval_time: 5m
+        exp_alerts: []
+      - alertname: InferenceReplicasNotStarting
+        eval_time: 12m
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              namespace: inference
+              deployment: vllm
+            exp_annotations:
+              summary: vLLM replicas have been unavailable for 10 minutes
+              runbook: https://github.com/sillykea/inference-autoscaler/blob/main/docs/runbook.md#replicas-not-starting

@@ -1,0 +1,80 @@
+# Recording rules for what the pool costs, and alerts for when scaling is
+# not keeping up. The cost model is in docs/adr/0003-cost-per-token.md.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: inference-autoscaler
+  namespace: inference
+spec:
+  groups:
+    - name: inference-cost
+      interval: 30s
+      rules:
+        # Price of one replica's node per hour. Set it from your bill: on-demand
+        # g6.xlarge, a savings plan rate, or the blended spot price.
+        - record: inference:gpu_hourly_price_usd
+          expr: vector(1.00)
+        # Replicas that exist bill, ready or not: a node is paid for from
+        # launch, through the image pull and the weight load.
+        - record: inference:gpu_replicas
+          expr: sum(kube_deployment_status_replicas{namespace="inference", deployment="vllm"}) or vector(0)
+        - record: inference:gpu_cost_usd_per_hour
+          expr: inference:gpu_replicas * scalar(inference:gpu_hourly_price_usd)
+        - record: inference:pool_tokens_per_second
+          expr: |
+            (sum(rate(vllm:prompt_tokens_total[5m])) or vector(0))
+            + (sum(rate(vllm:generation_tokens_total[5m])) or vector(0))
+        # Undefined while the pool is idle or empty rather than infinite or 0.
+        - record: inference:pool_cost_usd_per_1k_tokens
+          expr: |
+            inference:gpu_cost_usd_per_hour / 3600
+            / (inference:pool_tokens_per_second > 0) * 1000
+        # What the gateway spent on hosted models while the pool was asleep,
+        # warming or full. The gateway prices hosted models only.
+        - record: inference:hosted_cost_usd_per_hour
+          expr: sum(rate(llm_gateway_cost_usd_total{provider!="vllm"}[5m])) * 3600 or vector(0)
+        - record: inference:fallback_ratio
+          expr: |
+            sum(rate(llm_gateway_fallbacks_total{from="vllm"}[5m]))
+            / (sum(rate(llm_gateway_requests_total{provider="vllm"}[5m])) > 0)
+        - record: inference:ttft_seconds:p95
+          expr: histogram_quantile(0.95, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket[5m])))
+
+    - name: inference-alerts
+      rules:
+        - alert: InferencePoolAtMaxWithBacklog
+          expr: |
+            inference:gpu_replicas >= 8
+            and (sum(vllm:num_requests_waiting) or vector(0)) > 32
+          for: 10m
+          labels: { severity: warning }
+          annotations:
+            summary: vLLM is at maxReplicaCount and requests are still queueing
+            runbook: https://github.com/sillykea/inference-autoscaler/blob/main/docs/runbook.md#pool-at-max-with-a-backlog
+        - alert: InferenceReplicasNotStarting
+          expr: |
+            kube_deployment_spec_replicas{namespace="inference", deployment="vllm"}
+            > kube_deployment_status_replicas_available{namespace="inference", deployment="vllm"}
+          # A normal cold start takes about 150 s; ten minutes means no GPU
+          # capacity, a failed image pull or a model that does not fit.
+          for: 10m
+          labels: { severity: critical }
+          annotations:
+            summary: vLLM replicas have been unavailable for 10 minutes
+            runbook: https://github.com/sillykea/inference-autoscaler/blob/main/docs/runbook.md#replicas-not-starting
+        - alert: InferenceTTFTHigh
+          expr: inference:ttft_seconds:p95 > 5
+          for: 10m
+          labels: { severity: warning }
+          annotations:
+            summary: "p95 time to first token is {{ $value | humanizeDuration }}"
+            runbook: https://github.com/sillykea/inference-autoscaler/blob/main/docs/runbook.md#slow-first-token
+        - alert: InferenceFallbackHigh
+          # Some fallback is the design (cold starts). A pool that is up and
+          # still sending a fifth of its traffic elsewhere is not.
+          expr: inference:fallback_ratio > 0.2 and inference:gpu_replicas > 0
+          for: 30m
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $value | humanizePercentage }} of requests for the pool are falling back"
+            runbook: https://github.com/sillykea/inference-autoscaler/blob/main/docs/runbook.md#high-fallback
