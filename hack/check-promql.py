@@ -22,7 +22,7 @@ root = pathlib.Path(__file__).resolve().parent.parent
 # Resolve to an absolute path: the rule tests run from a temporary
 # directory, where a relative ./promtool would not be found.
 promtool = sys.argv[1] if len(sys.argv) > 1 else "promtool"
-promtool = shutil.which(promtool) or str(pathlib.Path(promtool).resolve())
+promtool = str(pathlib.Path(shutil.which(promtool) or promtool).resolve())
 out = pathlib.Path(tempfile.mkdtemp())
 
 rule = yaml.safe_load((root / "deploy/monitoring/rules.yaml").read_text())
