@@ -41,7 +41,7 @@ prom() { # prom <query>: prints the first value, fails if there is none
     wget -qO- "http://localhost:9090/api/v1/query?query=$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1]))' "$1")" |
     python3 -c 'import json,sys; r=json.load(sys.stdin)["data"]["result"]; assert r, "no result"; print(r[0]["value"][1])'
 }
-cost_recorded() { v=$(prom 'inference:pool_cost_usd_per_1k_tokens'); echo "pool cost per 1k tokens: \$$v"; }
+cost_recorded() { prom 'inference:pool_cost_usd_per_1k_tokens' > /tmp/cost-per-1k; }
 
 dump() {
   log "diagnostics"
@@ -109,7 +109,7 @@ until_ok 90 "requests answered by the pool" served_by vllm
 
 log "5. the cost rules produce a cost per token"
 until_ok 180 "inference:pool_cost_usd_per_1k_tokens recorded" cost_recorded
-cost_recorded
+echo "pool cost per 1k tokens: \$$(cat /tmp/cost-per-1k)"
 
 log "6. traffic stops: the pool goes back to zero"
 kubectl -n inference delete pod load --wait=false
