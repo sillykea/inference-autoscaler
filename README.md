@@ -1,6 +1,7 @@
 # inference-autoscaler
 
 [![ci](https://github.com/sillykea/inference-autoscaler/actions/workflows/ci.yml/badge.svg)](https://github.com/sillykea/inference-autoscaler/actions/workflows/ci.yml)
+[![e2e](https://github.com/sillykea/inference-autoscaler/actions/workflows/e2e.yml/badge.svg)](https://github.com/sillykea/inference-autoscaler/actions/workflows/e2e.yml)
 
 Self-hosted LLM inference on Kubernetes that costs nothing when nobody is using it. vLLM serves the model on GPU nodes, KEDA scales it from zero to eight replicas on queue depth, Karpenter adds and removes the GPU nodes underneath, and [llm-gateway](https://github.com/sillykea/llm-gateway) sends requests to a hosted model while the pool is asleep or warming up. A Prometheus rule turns all of it into one number: what a thousand tokens actually cost.
 
@@ -58,6 +59,21 @@ go run ./cmd/simulate -cold-start 300 -gpu-hourly 0.8 # your numbers
 
 ## Validation without a GPU
 
+**On a real cluster, in CI.** [test/e2e](test/e2e/run.sh) runs the ScaledObject, rules and ServiceMonitor from `deploy/` on kind against real KEDA, Prometheus Operator and llm-gateway, with the mock vLLM as the pool and a second mock as the hosted model. Each run checks the whole cycle; on the first passing run (cooldown shortened to 30 s for CI, triggers and thresholds unchanged):
+
+| Step | Result |
+|---|---|
+| No traffic | KEDA scaled the pool to zero |
+| Traffic while asleep | answered by the hosted model |
+| Gateway demand | woke the pool 53 s after traffic started; a replica was ready 21 s later |
+| Pool ready | the gateway moved traffic to it |
+| Cost rules | recorded a cost per 1,000 tokens |
+| Traffic stops | back to zero after 171 s: the 2-minute rate window, then the cooldown |
+
+Writing it found a bug in the test, not the setup: Kubernetes omits `status.replicas` at zero, so the first version never saw the pool reach the zero KEDA had already scaled it to.
+
+**Offline, on every push:**
+
 | What | How |
 |---|---|
 | Every manifest, including KEDA, Karpenter and Prometheus Operator objects | `kubeconform -strict` against the upstream schemas |
@@ -89,6 +105,7 @@ make test      # Go tests with the race detector
 make promql    # promtool checks and rule tests (needs promtool and PyYAML)
 make manifests # kubeconform
 make simulate
+test/e2e/run.sh # on a kind cluster: needs kind, kubectl, helm, docker
 ```
 
 ## Layout
