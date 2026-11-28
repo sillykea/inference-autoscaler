@@ -68,7 +68,7 @@ go run ./cmd/simulate -cold-start 300 -gpu-hourly 0.8 # your numbers
 
 The PromQL tests found a real bug before any cluster did: the demand query first used `rate(...[1m])`, which returns nothing when the window holds only one scrape, so KEDA would have read zero demand and left the pool asleep. It now uses a 2-minute window, and each half of the sum defaults to zero on its own, because the breaker metric doesn't exist until the breaker first opens.
 
-**Not yet run on GPUs.** The manifests, rules and scaling logic are validated as above, and the cost figures come from the simulator's assumptions. The next step is a load test on a real g6.xlarge to replace those assumptions with measurements.
+**Not yet run on GPUs.** The manifests, rules and scaling logic are validated as above, and the cost figures come from the simulator's assumptions. `cmd/benchmark` measures a real vLLM server at increasing concurrency and fits the simulator's throughput curve to it; [docs/gpu-benchmark.md](docs/gpu-benchmark.md) is the hour-long run on a g6.xlarge that replaces the assumptions with measurements.
 
 ## Run it
 
@@ -96,6 +96,7 @@ make simulate
 ```
 cmd/simulate        policy comparison over a week of traffic
 cmd/mockvllm        fake vLLM for CPU-only clusters and tests
+cmd/benchmark       measures a real server and prints the simulator flags that match it
 internal/sim        traffic model, continuous batching, cold starts, KEDA and HPA logic
 deploy/             vLLM, KEDA, Karpenter, monitoring, gateway config
 dashboards/         Grafana: scaling and cost
