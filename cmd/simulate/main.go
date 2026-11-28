@@ -27,6 +27,7 @@ func main() {
 	flag.Float64Var(&pool.ColdStart, "cold-start", pool.ColdStart, "seconds from scale-up to a ready replica")
 	flag.Float64Var(&pool.GPUHourly, "gpu-hourly", pool.GPUHourly, "USD per replica-hour")
 	flag.Float64Var(&pool.PeakTokensPerSec, "tokens-per-sec", pool.PeakTokensPerSec, "aggregate decode tokens/s of one replica with a full batch")
+	flag.Float64Var(&pool.HalfBatch, "half-batch", pool.HalfBatch, "batch size that reaches half of -tokens-per-sec (cmd/benchmark fits both)")
 	markdown := flag.Bool("markdown", false, "print a Markdown table")
 	flag.Parse()
 
