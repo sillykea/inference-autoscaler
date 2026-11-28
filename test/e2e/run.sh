@@ -30,8 +30,9 @@ until_ok() {
   echo "ok: $what ($((SECONDS))s)"
 }
 
-replicas() { kubectl -n inference get deploy vllm -o jsonpath='{.status.replicas}' | sed 's/^$/0/'; }
-ready() { kubectl -n inference get deploy vllm -o jsonpath='{.status.readyReplicas}' | sed 's/^$/0/'; }
+# Kubernetes leaves these fields out when they are 0.
+replicas() { local r; r=$(kubectl -n inference get deploy vllm -o jsonpath='{.status.replicas}'); echo "${r:-0}"; }
+ready() { local r; r=$(kubectl -n inference get deploy vllm -o jsonpath='{.status.readyReplicas}'); echo "${r:-0}"; }
 at_zero() { [[ "$(replicas)" == 0 ]]; }
 has_ready() { [[ "$(ready)" -ge 1 ]]; }
 served_by() { kubectl -n inference logs load --tail=10 | grep -qi "x-gateway-provider: $1"; }
