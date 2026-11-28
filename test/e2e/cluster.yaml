@@ -1,0 +1,111 @@
+# What the e2e test deploys besides the repo's own manifests: the gateway,
+# with the pool first in chat-default and a second mock as the "hosted"
+# model it falls back to, and a ServiceMonitor so KEDA sees its demand.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gateway
+  namespace: inference
+data:
+  gateway.json: |
+    {
+      "listen": ":8080",
+      "api_keys": [{ "name": "e2e", "key_env": "GATEWAY_API_KEY" }],
+      "providers": [
+        { "name": "vllm", "type": "openai", "base_url": "http://vllm.inference.svc:8000", "local": true, "timeout_seconds": 10 },
+        { "name": "hosted", "type": "openai", "base_url": "http://hosted.inference.svc:8000", "timeout_seconds": 10 }
+      ],
+      "models": {
+        "chat-default": [
+          { "provider": "vllm", "model": "llama-3.1-8b" },
+          { "provider": "hosted", "model": "gpt-4o-mini" }
+        ]
+      },
+      "pii": { "mode": "off" },
+      "cache": { "backend": "off" },
+      "limits": { "max_in_flight": 64, "breaker_threshold": 3, "breaker_cooldown_seconds": 5 }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  namespace: inference
+  labels: { app.kubernetes.io/name: gateway }
+spec:
+  selector:
+    matchLabels: { app.kubernetes.io/name: gateway }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: gateway }
+    spec:
+      containers:
+        - name: gateway
+          image: ghcr.io/sillykea/llm-gateway:c693a21c2bdef50a8eead1c933ea31f3d0e25cf0
+          args: [-config, /etc/gateway/gateway.json]
+          env:
+            - { name: GATEWAY_API_KEY, value: e2e-key }
+          ports:
+            - { name: http, containerPort: 8080 }
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: 2
+          volumeMounts:
+            - { name: config, mountPath: /etc/gateway }
+      volumes:
+        - name: config
+          configMap: { name: gateway }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+  namespace: inference
+  labels: { app.kubernetes.io/name: gateway }
+spec:
+  selector: { app.kubernetes.io/name: gateway }
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: gateway
+  namespace: inference
+spec:
+  selector:
+    matchLabels: { app.kubernetes.io/name: gateway }
+  endpoints:
+    - { port: http, path: /metrics, interval: 5s }
+---
+# The "hosted" model: always up, so fallback has somewhere to go.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hosted
+  namespace: inference
+  labels: { app.kubernetes.io/name: hosted }
+spec:
+  selector:
+    matchLabels: { app.kubernetes.io/name: hosted }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: hosted }
+    spec:
+      containers:
+        - name: hosted
+          image: mockvllm:e2e
+          imagePullPolicy: Never
+          args: [-model=gpt-4o-mini, -tokens-per-sec=500]
+          ports:
+            - { name: http, containerPort: 8000 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hosted
+  namespace: inference
+spec:
+  selector: { app.kubernetes.io/name: hosted }
+  ports:
+    - { name: http, port: 8000, targetPort: http }
